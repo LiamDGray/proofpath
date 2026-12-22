@@ -588,11 +588,14 @@ def with_link_references(document: Document) -> Document:
     located where it was first written -- which is the paragraph whose sentences it
     then backs.
     """
+    from proofpath.search import canonical
+
     found: dict[str, Locator] = {}
     for paragraph in document.paragraphs:
         for url, offset in resolve.find_urls(paragraph.text):
-            if url not in found:
-                found[url] = document.locate(paragraph.index, offset)
+            key = canonical(url)
+            if key not in found:
+                found[key] = document.locate(paragraph.index, offset)
     if not found:
         return document
     return replace(

@@ -45,7 +45,10 @@ class Searcher(Protocol):
 
 
 # Parameters that name the campaign a link came from, not the page it points at.
-_TRACKING = re.compile(r"^(utm_\w+|fbclid|gclid|mc_cid|mc_eid)$")
+_TRACKING = re.compile(
+    r"^(?:(?:amp;)?utm_\w+|fbclid|gclid|mc_cid|mc_eid|taid|icid|__cf_chl_tk|__cf_chl_rt_tk)$",
+    re.IGNORECASE,
+)
 
 
 def canonical(url: str) -> str:
