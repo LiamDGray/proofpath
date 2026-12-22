@@ -219,6 +219,10 @@ def find_markers(doc: Document) -> list[CitationMarker]:
     return markers
 
 
+_INLINE_LINK_URL = re.compile(r"\(\s*https?://[^)\s]+\s*\)")
+_EMPTY_PARENS = re.compile(r"\(\s*\)")
+
+
 def strip_markers(text: str, markers: Sequence[CitationMarker], *, offset: int = 0) -> str:
     """``text`` with every marker span cut out, whitespace collapsed, punctuation closed up.
 
@@ -241,7 +245,15 @@ def strip_markers(text: str, markers: Sequence[CitationMarker], *, offset: int =
         cursor = end
         cut = True
     kept.append(text[cursor:])
-    return _BEFORE_PUNCTUATION.sub("", " ".join("".join(kept).split()))
+    cleaned = "".join(kept)
+    if cut:
+        # Removing ``[1]`` from a Markdown link citation ``([1](https://...))`` leaves
+        # ``((https://...))`` behind; strip the link target and empty wrappers so raw
+        # URLs never leak into NLI claim judging.
+        cleaned = _INLINE_LINK_URL.sub("", cleaned)
+        while _EMPTY_PARENS.search(cleaned):
+            cleaned = _EMPTY_PARENS.sub("", cleaned)
+    return _BEFORE_PUNCTUATION.sub("", " ".join(cleaned.split()))
 
 
 @dataclass(frozen=True)
