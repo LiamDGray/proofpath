@@ -69,7 +69,7 @@ from proofpath.models import Label, Passage, Verdict
 from proofpath.oa import OpenAccess
 from proofpath.paths import models_dir
 from proofpath.pipeline import DEFAULT_THRESHOLDS, Thresholds
-from proofpath.polite import PoliteClient, ProviderError, user_agent
+from proofpath.polite import HostThrottle, PoliteClient, ProviderError, user_agent
 from proofpath.profiles import DEFAULT_PROFILE, PROFILES, NliProfile, profile_installed
 from proofpath.providers import (  # noqa: F401 - two names re-exported, see below
     ARXIV_PREFIX,
@@ -411,7 +411,12 @@ class Engine:
             fetcher = Fetcher(config=config, gate=gate, cache=cache, interactive=interactive)
             closers.append(fetcher.close)
             email = config.contact.email
-            client = PoliteClient(contact_email=email)
+            throttle = (
+                HostThrottle(state_dir=cache.path.parent / "throttle")
+                if cache is not None
+                else None
+            )
+            client = PoliteClient(contact_email=email, throttle=throttle)
             closers.append(client.client.close)
             # On the run's polite client, so the provider is throttled like any host.
             setup = build_searcher(config.search, client)
@@ -420,7 +425,7 @@ class Engine:
             # owner to close it; handing it one keeps every socket on ``_closers``.
             resolver_client = httpx.Client(headers={"User-Agent": user_agent(email)}, timeout=20.0)
             closers.append(resolver_client.close)
-            resolver = Resolver(contact_email=email, client=resolver_client)
+            resolver = Resolver(contact_email=email, client=resolver_client, throttle=throttle)
             device_name = device_mod.onnx_device_name()
             machine = platform.machine()
             # The same ``prompt`` as the browser gate: in the TUI that is its own

@@ -24,6 +24,7 @@ from proofpath.polite import (  # noqa: F401 - re-exported for existing callers 
     MAX_RETRY_AFTER,
     MIN_INTERVAL,
     REPO_URL,
+    HostThrottle,
     PoliteClient,
     ProviderError,
 )
@@ -793,9 +794,14 @@ class Resolver:
         client: httpx.Client | None = None,
         retries: int = 2,
         timeout: float = 20.0,
+        throttle: HostThrottle | None = None,
     ) -> None:
         self._polite = PoliteClient(
-            contact_email=contact_email, client=client, retries=retries, timeout=timeout
+            contact_email=contact_email,
+            client=client,
+            retries=retries,
+            timeout=timeout,
+            throttle=throttle,
         )
 
     def _get(self, url: str, params: dict[str, Any]) -> httpx.Response:
