@@ -18,9 +18,16 @@ from __future__ import annotations
 import re
 import threading
 import time
+from contextlib import suppress
+from pathlib import Path
 from typing import Any
 
 import httpx
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
 
 from proofpath import __version__
 
@@ -108,14 +115,20 @@ class HostThrottle:
     adjusts a host's interval is obeyed by clients that already exist.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, state_dir: Path | None = None) -> None:
         self._guard = threading.Lock()
         self._locks: dict[str, threading.Lock] = {}
         self._last: dict[str, float] = {}
+        self._state_dir = state_dir
 
     @staticmethod
     def interval(host: str) -> float:
         return MIN_INTERVAL.get(host, DEFAULT_MIN_INTERVAL)
+
+    def _lock_path(self, host: str) -> Path:
+        assert self._state_dir is not None
+        safe = re.sub(r"[^a-zA-Z0-9._-]", "_", host) or "unknown"
+        return self._state_dir / f"{safe}.lock"
 
     def wait(self, host: str) -> float:
         """Block until this host may be called again; return the seconds waited."""
@@ -123,6 +136,34 @@ class HostThrottle:
             lock = self._locks.setdefault(host, threading.Lock())
         interval = self.interval(host)
         with lock:
+            if self._state_dir is not None and fcntl is not None:
+                self._state_dir.mkdir(parents=True, exist_ok=True)
+                lock_path = self._lock_path(host)
+                with lock_path.open("a+", encoding="utf-8") as handle:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                    try:
+                        handle.seek(0)
+                        raw = handle.read().strip()
+                        last_wall = float(raw) if raw else None
+                    except ValueError:
+                        last_wall = None
+                    try:
+                        waited = 0.0
+                        if last_wall is not None:
+                            waited = last_wall + interval - time.time()
+                            if waited > 0:
+                                time.sleep(waited)
+                        now_wall = time.time()
+                        handle.seek(0)
+                        handle.truncate()
+                        handle.write(f"{now_wall:.6f}\n")
+                        handle.flush()
+                    finally:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                with self._guard:
+                    self._last[host] = time.monotonic()
+                return max(waited, 0.0)
+
             with self._guard:
                 last = self._last.get(host)
             waited = 0.0
@@ -138,6 +179,10 @@ class HostThrottle:
         """Forget every recorded call. For tests and for a session that starts over."""
         with self._guard:
             self._last.clear()
+            if self._state_dir is not None and self._state_dir.exists():
+                for lock_file in self._state_dir.glob("*.lock"):
+                    with suppress(OSError):
+                        lock_file.unlink()
 
 
 #: The throttle every :class:`PoliteClient` uses unless it is handed another one.

@@ -12,13 +12,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+import random
 import re
 import sqlite3
-from collections.abc import Callable, Sequence
+import time
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
 
 import numpy as np
 
@@ -68,8 +76,7 @@ def _add_judgement_quote(conn: sqlite3.Connection) -> None:
     """
     columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(judgements)")}
     if columns and "quote" not in columns:
-        with conn:
-            conn.execute("ALTER TABLE judgements ADD COLUMN quote TEXT NOT NULL DEFAULT ''")
+        conn.execute("ALTER TABLE judgements ADD COLUMN quote TEXT NOT NULL DEFAULT ''")
 
 
 RAW_TEXT_TTL_DAYS = 7
@@ -87,6 +94,33 @@ CACHEABLE_STATES = frozenset(
     {State.RESOLVED, State.RESOLVED_LOW, State.AMBIGUOUS, State.GHOST, State.NOT_INDEXED}
 )
 DB_FILENAME = "proofpath.sqlite3"
+DEFAULT_BUSY_TIMEOUT_MS = 30_000
+_LOCK_RETRY_ATTEMPTS = 8
+
+
+def _is_lock_error(exc: sqlite3.OperationalError) -> bool:
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
+@contextmanager
+def _init_lock(db_path: Path) -> Iterator[None]:
+    """Serialize cold DB initialization and schema migrations across processes."""
+    if fcntl is None or str(db_path) == ":memory:":
+        yield
+        return
+    lock_path = db_path.parent / f"{db_path.name}.init.lock"
+    with lock_path.open("a+") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _split_ddl(schema_sql: str) -> list[str]:
+    """Split schema SQL into individual DDL statements for transactional execution."""
+    return [stmt.strip() for stmt in schema_sql.split(";") if stmt.strip()]
 
 # Kept apart from the rest of the schema, one statement per entry: a migration
 # recreates this table inside a transaction (where ``executescript`` is not allowed,
@@ -378,44 +412,104 @@ class SourceDetail:
 
 
 class Cache:
-    def __init__(self, path: Path | None = None) -> None:
+    def __init__(
+        self, path: Path | None = None, *, busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS
+    ) -> None:
         self.path = path or cache_dir() / DB_FILENAME
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self.path))
-        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._busy_timeout_ms = int(busy_timeout_ms)
+        self._conn = sqlite3.connect(
+            str(self.path),
+            timeout=self._busy_timeout_ms / 1000.0,
+            isolation_level=None,
+        )
+        self._conn.execute(f"PRAGMA busy_timeout={self._busy_timeout_ms}")
         self._conn.execute("PRAGMA foreign_keys=ON")
-        self._conn.executescript(_SCHEMA)
-        # ``CREATE TABLE IF NOT EXISTS`` leaves an older file's tables as they are, so
-        # the recorded version decides what still has to change. A file created just
-        # now records nothing, and its migration runs over the empty tables it just
-        # got: a no-op, and one code path instead of two.
-        row = self._conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
-        recorded = None if row is None else str(row[0])
         self.migrated_from: str | None = None
-        if recorded is None or _version(recorded) < _version(SCHEMA_VERSION):
-            # One transaction for the whole chain and the version it records: a step
-            # that fails leaves the old version in place and nothing half-applied, so
-            # the next open migrates the file properly instead of trusting a version
-            # its tables do not match. A file recording a newer version is left
-            # exactly as it is: never downgraded, never touched.
-            self._conn.execute("BEGIN")
+
+        if self._already_initialized():
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+            return
+
+        with _init_lock(self.path):
+            if self._already_initialized():
+                self._conn.execute("PRAGMA synchronous=NORMAL")
+                return
+            self._run_locked(lambda: self._conn.execute("PRAGMA journal_mode=WAL"))
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+            with self._write_tx():
+                for stmt in _split_ddl(_SCHEMA):
+                    self._conn.execute(stmt)
+            row = self._conn.execute(
+                "SELECT value FROM meta WHERE key = 'schema_version'"
+            ).fetchone()
+            recorded = None if row is None else str(row[0])
+            if recorded is None or _version(recorded) < _version(SCHEMA_VERSION):
+                # One transaction for the whole chain and the version it records: a step
+                # that fails leaves the old version in place and nothing half-applied, so
+                # the next open migrates the file properly instead of trusting a version
+                # its tables do not match. A file recording a newer version is left
+                # exactly as it is: never downgraded, never touched.
+                with self._write_tx():
+                    _migrate(self._conn, recorded or "0")
+                    self._conn.execute(
+                        "INSERT INTO meta(key, value) VALUES ('schema_version', ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (SCHEMA_VERSION,),
+                    )
+                # A new file was upgraded from nothing; an existing one lost its
+                # embeddings, which the report may want to mention.
+                self.migrated_from = recorded
+            if recorded is None or _version(recorded) <= _version(SCHEMA_VERSION):
+                # Never on a file from a newer proofpath, which is left exactly as it is.
+                with self._write_tx():
+                    _add_judgement_quote(self._conn)
+
+    def _already_initialized(self) -> bool:
+        """Fast read-only check so warm concurrent opens take zero write locks."""
+        try:
+            mode_row = self._conn.execute("PRAGMA journal_mode").fetchone()
+            if mode_row is None or str(mode_row[0]).lower() != "wal":
+                return False
+            row = self._conn.execute(
+                "SELECT value FROM meta WHERE key = 'schema_version'"
+            ).fetchone()
+            if row is None or _version(str(row[0])) < _version(SCHEMA_VERSION):
+                return False
+            if _version(str(row[0])) == _version(SCHEMA_VERSION):
+                cols = {
+                    str(r[1]) for r in self._conn.execute("PRAGMA table_info(judgements)")
+                }
+                if "quote" not in cols:
+                    return False
+            return True
+        except sqlite3.OperationalError:
+            return False
+
+    def _run_locked(self, fn: Callable[[], Any]) -> Any:
+        """Run a short SQLite statement, retrying transient busy/locked errors."""
+        for attempt in range(_LOCK_RETRY_ATTEMPTS):
             try:
-                _migrate(self._conn, recorded or "0")
-                self._conn.execute(
-                    "INSERT INTO meta(key, value) VALUES ('schema_version', ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    (SCHEMA_VERSION,),
-                )
-            except Exception:
-                self._conn.rollback()
-                raise
-            self._conn.commit()
-            # A new file was upgraded from nothing; an existing one lost its
-            # embeddings, which the report may want to mention.
-            self.migrated_from = recorded
-        if recorded is None or _version(recorded) <= _version(SCHEMA_VERSION):
-            # Never on a file from a newer proofpath, which is left exactly as it is.
-            _add_judgement_quote(self._conn)
+                return fn()
+            except sqlite3.OperationalError as exc:
+                if not _is_lock_error(exc) or attempt == _LOCK_RETRY_ATTEMPTS - 1:
+                    raise
+                time.sleep(min(0.5, 0.02 * (2**attempt)) + random.uniform(0.0, 0.02))
+        raise AssertionError("unreachable")
+
+    @contextmanager
+    def _write_tx(self) -> Iterator[None]:
+        """Execute a write transaction with ``BEGIN IMMEDIATE`` to avoid upgrade deadlocks."""
+        self._run_locked(lambda: self._conn.execute("BEGIN IMMEDIATE"))
+        try:
+            yield
+        except Exception:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+        else:
+            if self._conn.in_transaction:
+                self._conn.execute("COMMIT")
 
     def close(self) -> None:
         self._conn.close()
@@ -445,7 +539,7 @@ class Cache:
         # with foreign keys on that cascades into the source's chunks and verdicts.
         # A re-fetch must keep both (spec section 16: embeddings stay, the quoted
         # passage stays with the verdict).
-        with self._conn:
+        with self._write_tx():
             self._conn.execute(
                 "INSERT INTO sources(source_id, scheme, title, url, text_kind, fetched_at) "
                 "VALUES (?, ?, ?, ?, ?, ?) "
@@ -493,7 +587,7 @@ class Cache:
         """Relabel a stored source once its real grade is known (the open-access
         chain measures a page's length only after the ladder has cached it). A
         source that was never stored stays absent."""
-        with self._conn:
+        with self._write_tx():
             self._conn.execute(
                 "UPDATE sources SET text_kind = ? WHERE source_id = ?", (text_kind, source_id)
             )
@@ -519,7 +613,7 @@ class Cache:
     def expire(self, *, now: datetime | None = None) -> int:
         """Drop expired raw text and the quotable chunk text that came from it."""
         cutoff = _iso(now or _now())
-        with self._conn:
+        with self._write_tx():
             expired = [
                 r[0]
                 for r in self._conn.execute(
@@ -559,7 +653,7 @@ class Cache:
         arr = np.asarray(vectors, dtype="<f4")
         if len(passages) != len(arr):
             raise ValueError("one vector per passage is required")
-        with self._conn:
+        with self._write_tx():
             # Across every embedding model, not just this one: the text is a property
             # of the source, and whichever model noticed first is the one that knows.
             digests = {
@@ -621,7 +715,7 @@ class Cache:
         now: datetime | None = None,
     ) -> None:
         passage = verdict.passage
-        with self._conn:
+        with self._write_tx():
             self._conn.execute(
                 "INSERT OR REPLACE INTO verdicts(claim_hash, source_id, model_id, label, score, "
                 "tier, reason, passage_text, passage_index, created_at) "
@@ -668,7 +762,7 @@ class Cache:
     ) -> None:
         """Store one judge opinion on the passage it was shown. Re-asking the same
         judge about the same passage replaces what it said."""
-        with self._conn:
+        with self._write_tx():
             self._conn.execute(
                 "INSERT INTO judgements(claim_hash, source_id, judge_model, label, rationale, "
                 "created_at, quote) VALUES (?, ?, ?, ?, ?, ?, ?) "
@@ -740,7 +834,7 @@ class Cache:
         if result.state not in CACHEABLE_STATES:
             return
         moment = now or _now()
-        with self._conn:
+        with self._write_tx():
             self._conn.execute(
                 "INSERT INTO resolutions(raw_hash, state, best_json, candidates_json, "
                 "notes_json, match_json, resolved_at, expires_at) "
@@ -779,7 +873,7 @@ class Cache:
         week: a paper that is clean today can be retracted tomorrow."""
         moment = now or _now()
         days = RETRACTION_HIT_TTL_DAYS if notice is not None else RETRACTION_MISS_TTL_DAYS
-        with self._conn:
+        with self._write_tx():
             self._conn.execute(
                 "INSERT INTO retractions(doi, retraction_json, checked_at, expires_at) "
                 "VALUES (?, ?, ?, ?) "
@@ -851,7 +945,7 @@ class Cache:
         """Remove sources (cascading to text, chunks and verdicts) and the cached
         lookups. One transaction, so the file is never half cleared."""
         cutoff = _iso(now or _now())
-        with self._conn:
+        with self._write_tx():
             if expired_only:
                 sources = self._conn.execute(
                     "DELETE FROM sources WHERE source_id IN "
